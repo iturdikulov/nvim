@@ -10,7 +10,7 @@ return {
                 minimal = true,
                 overrides = function()
                     return {
-                        DiffAdd = { bg = "#173323" },
+                        DiffAdd = { bg = "#0c1612" },
                         DiffDelete = { bg = "#2f181e" },
                         DiffChange = { bg = "#0d1726" },
                         DiffText = { bg = "#1d3d52" },

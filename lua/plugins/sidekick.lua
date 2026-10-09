@@ -1,23 +1,52 @@
-local CLI = "cursor"
+-- Агенты для <M-x>: name — префикс tool/tmux-сессии (cursor_1 — как раньше), base — sk/cli/<base>.lua
+local AGENTS = {
+  { name = "claude", bin = "claude", label = "Claude Code" },
+  { name = "codex", bin = "codex", label = "Codex" },
+  { name = "cursor", bin = "cursor-agent", label = "Cursor Agent" },
+}
 local MAX_SLOTS = 10
-local CLI_PATTERN = "^" .. CLI .. "_%d+$"
+-- Диспетчер из ~/az: в ~/az — песочница az-agent, иначе обычный запуск (как zsh-обёртки)
+local DISPATCHER = vim.fn.expand("~/az/scripts/agent-sandbox/az-agent")
 
-local function make_tool()
-  -- Без is_proc: иначе tmux discovery схлопывает несколько cursor-agent в один tool.
-  return { cmd = { "cursor-agent" } }
+local function agent_by_name(name)
+  for _, a in ipairs(AGENTS) do
+    if a.name == name then
+      return a
+    end
+  end
 end
 
+local function base_config(name)
+  local f = vim.api.nvim_get_runtime_file("sk/cli/" .. name .. ".lua", false)[1]
+  local ok, ret = pcall(dofile, f or "")
+  return ok and type(ret) == "table" and ret or {}
+end
+
+local function make_tool(agent)
+  -- Берём дефолты sidekick (format, resume, continue), но без is_proc: иначе tmux discovery
+  -- схлопывает несколько сессий одного агента в один tool.
+  local tool = vim.deepcopy(base_config(agent.name))
+  tool.is_proc = nil
+  if vim.fn.executable(DISPATCHER) == 1 then
+    tool.cmd = { DISPATCHER, agent.bin }
+  else
+    tool.cmd = { agent.bin }
+  end
+  return tool
+end
+
+---@param agent table
 ---@param n integer
-local function ensure_slot(n)
-  local name = ("%s_%d"):format(CLI, n)
+local function ensure_slot(agent, n)
+  local name = ("%s_%d"):format(agent.name, n)
   local tools = require("sidekick.config").cli.tools
   if not tools[name] then
-    tools[name] = make_tool()
+    tools[name] = make_tool(agent)
   end
   return name
 end
 
---- Re-register cursor_N tools for tmux sessions that survived a Neovim restart
+--- Re-register <agent>_N tools for tmux sessions that survived a Neovim restart
 --- (sid = "<tool> <sha256(cwd)[:16-#tool]>"). Windows are not opened here.
 local function reconnect_sessions()
   if vim.fn.executable("tmux") ~= 1 then
@@ -38,26 +67,54 @@ local function reconnect_sessions()
   Config.cli.tools = Config.cli.tools or {}
   for _, line in ipairs(lines) do
     local tool_name, hash = line:match("^(.-) (%w+)$")
-    if tool_name and hash and tool_name:match(CLI_PATTERN) and not Config.cli.tools[tool_name] then
+    local agent = tool_name and agent_by_name(tool_name:match("^(.-)_%d+$") or "")
+    if agent and hash and not Config.cli.tools[tool_name] then
       local expected_len = 16 - #tool_name
       if expected_len > 0 and #hash == expected_len and full_hash:sub(1, expected_len) == hash then
-        Config.cli.tools[tool_name] = make_tool()
+        Config.cli.tools[tool_name] = make_tool(agent)
       end
     end
   end
 end
 
-local function toggle_slot()
-  local n = vim.v.count
-  if n == 0 then
-    n = 1
-  end
+local function in_az()
+  local cwd = vim.fn.resolve(vim.fn.getcwd())
+  local az = vim.fn.resolve(vim.fn.expand("~/az"))
+  return cwd == az or vim.startswith(cwd, az .. "/")
+end
+
+local function open_slot(agent, n)
   if n > MAX_SLOTS then
-    vim.notify(("Sidekick: max %d cursor sessions"):format(MAX_SLOTS), vim.log.levels.WARN)
+    vim.notify(("Sidekick: max %d sessions"):format(MAX_SLOTS), vim.log.levels.WARN)
     return
   end
-  local name = ensure_slot(n)
-  require("sidekick.cli").toggle({ name = name, focus = true })
+  vim.g.sidekick_agent = agent.name
+  require("sidekick.cli").toggle({ name = ensure_slot(agent, n), focus = true })
+end
+
+--- Выбор агента; count сохраняется для слота.
+local function pick_agent(n)
+  local where = in_az() and " [песочница az-agent]" or ""
+  vim.ui.select(AGENTS, {
+    prompt = "Агент" .. where,
+    format_item = function(a)
+      return a.label .. (a.name == vim.g.sidekick_agent and "  (текущий)" or "")
+    end,
+  }, function(agent)
+    if agent then
+      open_slot(agent, n)
+    end
+  end)
+end
+
+local function toggle_slot()
+  local n = math.max(vim.v.count, 1)
+  local agent = agent_by_name(vim.g.sidekick_agent or "")
+  if agent then
+    open_slot(agent, n)
+  else
+    pick_agent(n)
+  end
 end
 
 return {
@@ -110,9 +167,11 @@ return {
     require("sidekick").setup(opts)
 
     -- Дефолты Sidekick объединяются с opts, поэтому ограничиваем список после setup.
-    require("sidekick.config").cli.tools = {
-      [CLI .. "_1"] = make_tool(),
-    }
+    local tools = {}
+    for _, agent in ipairs(AGENTS) do
+      tools[agent.name .. "_1"] = make_tool(agent)
+    end
+    require("sidekick.config").cli.tools = tools
 
     reconnect_sessions()
     vim.api.nvim_create_autocmd("DirChanged", {
@@ -207,7 +266,15 @@ return {
       "<M-x>",
       toggle_slot,
       mode = { "n", "t" },
-      desc = "Toggle Sidekick Cursor CLI (count = slot 1..10)",
+      desc = "Toggle Sidekick agent (count = slot 1..10; first time — pick agent)",
+    },
+    {
+      "<M-X>",
+      function()
+        pick_agent(math.max(vim.v.count, 1))
+      end,
+      mode = { "n", "t" },
+      desc = "Pick Sidekick agent (claude/codex/cursor) and open slot",
     },
   },
 }

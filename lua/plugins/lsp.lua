@@ -431,6 +431,7 @@ return {
 			"gdscript",
 			"gopls",
 			"dockerls",
+			"yamlls", -- host/mason only (not in az .devcontainer images)
 		}
 		if not is_windows then
 			table.insert(base_config_lsp, "asm_lsp")
@@ -447,7 +448,10 @@ return {
 			capabilities = capabilities,
 			filetypes = { "yaml", "yaml.ansible" },
 			root_dir = function(bufnr, on_dir)
-				on_dir(vim.fs.root(bufnr, { "ansible.cfg", ".ansible-lint" }))
+				local root = vim.fs.root(bufnr, { "ansible.cfg", ".ansible-lint" })
+				if root then
+					on_dir(root)
+				end
 			end,
 			before_init = function(_, config)
 				local root = config.root_dir
@@ -479,9 +483,9 @@ return {
 		vim.lsp.enable("ansiblels")
 
 		-- JS/TS/Vue lint: nvim-lint + eslint_d (host); format: conform + prettier
+		-- yamlls / ansiblels: host + mason only (no yaml-language-server in az images)
 		local container_base_lsp = {
 			{ name = "bashls" },
-			{ name = "yamlls", cmd = { "yaml-language-server", "--stdio" } },
 			{ name = "jsonls", cmd = { "vscode-json-language-server", "--stdio" } },
 		}
 

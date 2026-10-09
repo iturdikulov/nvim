@@ -368,8 +368,14 @@ return {
 
 					system_async(
 						{
-							project_root .. "/az",
+							"docker",
+							"compose",
+							"-f",
+							project_root .. "/docker-compose.yml",
+							"-f",
+							project_root .. "/docker-compose.override.yml",
 							"up",
+							"-d",
 							"--no-deps",
 							frontend.compose_service,
 						},
@@ -601,7 +607,7 @@ return {
 				local project_root = config and config.backend_project_root
 
 				if not service or not project_root then
-					vim.notify("DAP Logs: attach to an az backend first.", vim.log.levels.WARN)
+					vim.notify("DAP Logs: attach to a backend first.", vim.log.levels.WARN)
 					return
 				end
 
@@ -794,7 +800,18 @@ return {
 
 			local function compose_up(project_root, service, callback)
 				system_async(
-					{ project_root .. "/az", service.compose_service },
+					{
+						"docker",
+						"compose",
+						"-f",
+						project_root .. "/docker-compose.yml",
+						"-f",
+						project_root .. "/docker-compose.override.yml",
+						"up",
+						"-d",
+						"--no-deps",
+						service.compose_service,
+					},
 					{ cwd = project_root, text = true, timeout = 900000 },
 					function(result)
 						if result.code ~= 0 then
@@ -822,6 +839,10 @@ return {
 				system_async({
 					"docker",
 					"compose",
+					"-f",
+					project_root .. "/docker-compose.yml",
+					"-f",
+					project_root .. "/docker-compose.override.yml",
 					"exec",
 					"-T",
 					service.compose_service,
