@@ -9,12 +9,16 @@ return {
         local is_windows = require("config.platform").is_windows
         local rg = vim.fn.exepath("rg")
 
-        local find_command
-        if rg ~= "" then
-            find_command = { rg, "--files", "--color", "never" }
-            if not is_windows then
-                vim.list_extend(find_command, { "-L", "--sortr=modified" })
+        -- Fresh table each call: telescope mutates find_command (search_dirs, flags).
+        local function find_command()
+            if rg == "" then
+                return nil
             end
+            local cmd = { rg, "--files", "--color", "never" }
+            if not is_windows then
+                vim.list_extend(cmd, { "-L", "--sortr=modified" })
+            end
+            return cmd
         end
 
         require("telescope").setup({
@@ -53,12 +57,7 @@ return {
         local builtin = require("telescope.builtin")
 
         vim.keymap.set("n", "<M-F>", builtin.oldfiles, { desc = "Old [f]iles" })
-        vim.keymap.set(
-            "n",
-            "<M-f>",
-            builtin.find_files,
-            { desc = "[F]ind [f]iles" }
-        )
+        vim.keymap.set("n", "<M-f>", builtin.find_files, { desc = "[F]ind [f]iles" })
 
         vim.keymap.set("n", "<leader>ff", function()
             if vim.fn.filereadable(".git/HEAD") == 1 then

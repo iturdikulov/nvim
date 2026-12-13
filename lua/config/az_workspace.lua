@@ -1,7 +1,15 @@
---- Корни проектов az-monorepo (маркер — файл `az` в корне) для container-LSP/lint.
+--- Корни проектов az-monorepo (маркер — файл `az` в корне, gitignored) для LSP/lint.
+--- Важно: только файл, не каталог — иначе ~/az ложно даёт workspace=/home/<user>.
 local M = {}
 
 local WORKSPACE_MARKER = "az"
+
+--- @param path string
+--- @return boolean
+local function is_marker_file(path)
+	local st = vim.uv.fs_stat(path)
+	return st ~= nil and st.type == "file"
+end
 
 --- @param dir string|nil
 --- @return string?
@@ -11,7 +19,7 @@ local function find_workspace_from_dir(dir)
 	end
 	dir = vim.fs.normalize(dir)
 	while dir and dir ~= "/" do
-		if vim.uv.fs_stat(vim.fs.joinpath(dir, WORKSPACE_MARKER)) then
+		if is_marker_file(vim.fs.joinpath(dir, WORKSPACE_MARKER)) then
 			return dir
 		end
 		dir = vim.fs.dirname(dir)
@@ -22,29 +30,15 @@ end
 --- @param bufnr integer
 --- @return string?
 function M.workspace_root(bufnr)
-	return vim.fs.root(bufnr, WORKSPACE_MARKER)
+	return vim.fs.root(bufnr, function(name, path)
+		return name == WORKSPACE_MARKER and is_marker_file(path)
+	end)
 end
 
 --- @param dir string|nil
 --- @return boolean
 function M.is_under_workspace(dir)
 	return find_workspace_from_dir(dir) ~= nil
-end
-
---- @param dir string|nil
---- @return boolean
-function M.has_devcontainer_ancestor(dir)
-	if not dir or dir == "" then
-		return false
-	end
-	dir = vim.fs.normalize(dir)
-	while dir and dir ~= "/" do
-		if vim.uv.fs_stat(vim.fs.joinpath(dir, ".devcontainer")) then
-			return true
-		end
-		dir = vim.fs.dirname(dir)
-	end
-	return false
 end
 
 --- @param bufnr integer
@@ -82,24 +76,6 @@ function M.package_name(dir)
 		return nil
 	end
 	return dir:sub(#packages_dir + 1):match("^([^/]+)")
-end
-
---- `*-frontend` → alpine; всё остальное → python (ltms-backend).
---- @param dir string|nil
---- @return "frontend"|"backend"
-function M.container_kind(dir)
-	local name = M.package_name(dir)
-	if name and name:match("%-frontend$") then
-		return "frontend"
-	end
-	return "backend"
-end
-
---- @param kind "frontend"|"backend"
---- @param workspace string
---- @return string
-function M.devcontainer_config(kind, workspace)
-	return vim.fs.joinpath(workspace, ".devcontainer", kind, "devcontainer.json")
 end
 
 --- Маркер только строго внутри workspace (не сам корень monorepo).
@@ -148,6 +124,22 @@ end
 --- @return string?
 function M.find_workspace_from_dir(dir)
 	return find_workspace_from_dir(dir)
+end
+
+--- Интерпретатор из root/.venv, если есть.
+--- @param root string|nil
+--- @param is_windows boolean|nil
+--- @return string?
+function M.python_from_venv(root, is_windows)
+	if not root or root == "" then
+		return nil
+	end
+	local bin_dir = is_windows and "Scripts" or "bin"
+	local python = vim.fs.joinpath(root, ".venv", bin_dir, "python")
+	if vim.fn.executable(python) == 1 then
+		return python
+	end
+	return nil
 end
 
 return M

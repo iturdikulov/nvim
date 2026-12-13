@@ -1,20 +1,11 @@
--- Агенты для <M-x>: name — префикс tool/tmux-сессии (cursor_1 — как раньше), base — sk/cli/<base>.lua
+-- Sidekick: публичный API + свои tools (az-agent dispatcher, слоты _1).
 local AGENTS = {
-  { name = "claude", bin = "claude", label = "Claude Code" },
-  { name = "codex", bin = "codex", label = "Codex" },
-  { name = "cursor", bin = "cursor-agent", label = "Cursor Agent" },
+  { name = "pi", bin = "pi" },
+  { name = "claude", bin = "claude" },
+  { name = "codex", bin = "codex" },
+  { name = "cursor", bin = "cursor-agent" },
 }
-local MAX_SLOTS = 10
--- Диспетчер из ~/az: в ~/az — песочница az-agent, иначе обычный запуск (как zsh-обёртки)
 local DISPATCHER = vim.fn.expand("~/az/scripts/agent-sandbox/az-agent")
-
-local function agent_by_name(name)
-  for _, a in ipairs(AGENTS) do
-    if a.name == name then
-      return a
-    end
-  end
-end
 
 local function base_config(name)
   local f = vim.api.nvim_get_runtime_file("sk/cli/" .. name .. ".lua", false)[1]
@@ -23,10 +14,15 @@ local function base_config(name)
 end
 
 local function make_tool(agent)
-  -- Берём дефолты sidekick (format, resume, continue), но без is_proc: иначе tmux discovery
-  -- схлопывает несколько сессий одного агента в один tool.
+  -- Дефолты sk/cli/<name>.lua, без is_proc (иначе несколько сессий схлопываются).
   local tool = vim.deepcopy(base_config(agent.name))
   tool.is_proc = nil
+  -- pi (fullscreen/alt-screen): tmux history пустой → sidekick dump бесполезен.
+  if agent.name == "pi" then
+    tool.native_scroll = true
+    -- M-o не перехватывать (см. jump_last=false): Ghostty esc:o → Pi previousPrompt.
+    tool.keys = { jump_last = false }
+  end
   if vim.fn.executable(DISPATCHER) == 1 then
     tool.cmd = { DISPATCHER, agent.bin }
   else
@@ -35,86 +31,61 @@ local function make_tool(agent)
   return tool
 end
 
----@param agent table
----@param n integer
-local function ensure_slot(agent, n)
-  local name = ("%s_%d"):format(agent.name, n)
-  local tools = require("sidekick.config").cli.tools
-  if not tools[name] then
-    tools[name] = make_tool(agent)
+local function build_tools()
+  local tools = {}
+  for _, agent in ipairs(AGENTS) do
+    tools[agent.name .. "_1"] = make_tool(agent)
   end
-  return name
+  return tools
 end
 
---- Re-register <agent>_N tools for tmux sessions that survived a Neovim restart
---- (sid = "<tool> <sha256(cwd)[:16-#tool]>"). Windows are not opened here.
-local function reconnect_sessions()
-  if vim.fn.executable("tmux") ~= 1 then
+--- Один agent-процесс на весь ~/az: sid = hash(cwd), а у вкладок разный :tcd пакета.
+--- Без этого backend/frontend поднимают разных cursor_1. Единственный monkey-patch.
+local function share_agent_across_az_tabs()
+  local ok, Session = pcall(require, "sidekick.cli.session")
+  if not ok or Session._az_cwd_shared then
     return
   end
-  local ok_session, Session = pcall(require, "sidekick.cli.session")
-  local ok_config, Config = pcall(require, "sidekick.config")
-  if not (ok_session and ok_config) then
+  local orig = Session.cwd
+  Session.cwd = function(opts)
+    local cwd = orig(opts)
+    local root = require("config.az_workspace").find_workspace_from_dir(cwd)
+    return root and vim.fs.normalize(root) or cwd
+  end
+  Session._az_cwd_shared = true
+end
+
+--- sidekick.ctx() берёт winid из nvim_list_wins() (все tab'ы), а vim.fn.getcwd(winid)
+--- без tabnr даёт E5002 на чужой вкладке → send/<leader>fp падает до show=true.
+local function fix_context_getcwd_across_tabs()
+  local ok, Context = pcall(require, "sidekick.cli.context")
+  if not ok or Context._getcwd_fixed then
     return
   end
-
-  local lines = vim.fn.systemlist({ "tmux", "list-sessions", "-F", "#{session_name}" })
-  if vim.v.shell_error ~= 0 then
-    return
+  Context.ctx = function()
+    local wins = vim.tbl_filter(function(w)
+      local buf = vim.api.nvim_win_get_buf(w)
+      return vim.bo[buf].filetype ~= "sidekick_terminal"
+    end, vim.api.nvim_list_wins())
+    table.sort(wins, function(a, b)
+      return (vim.w[a].sidekick_visit or 0) > (vim.w[b].sidekick_visit or 0)
+    end)
+    local win = wins[1] or vim.api.nvim_get_current_win()
+    local buf = vim.api.nvim_win_get_buf(win)
+    local cursor = vim.api.nvim_win_get_cursor(win)
+    local cwd = vim.api.nvim_win_call(win, function()
+      return vim.fn.getcwd()
+    end)
+    return {
+      win = win,
+      buf = buf,
+      cwd = vim.fs.normalize(cwd),
+      row = cursor[1],
+      col = cursor[2] + 1,
+      range = Context.selection(buf),
+    }
   end
-
-  local full_hash = vim.fn.sha256(Session.cwd())
-  Config.cli.tools = Config.cli.tools or {}
-  for _, line in ipairs(lines) do
-    local tool_name, hash = line:match("^(.-) (%w+)$")
-    local agent = tool_name and agent_by_name(tool_name:match("^(.-)_%d+$") or "")
-    if agent and hash and not Config.cli.tools[tool_name] then
-      local expected_len = 16 - #tool_name
-      if expected_len > 0 and #hash == expected_len and full_hash:sub(1, expected_len) == hash then
-        Config.cli.tools[tool_name] = make_tool(agent)
-      end
-    end
-  end
-end
-
-local function in_az()
-  local cwd = vim.fn.resolve(vim.fn.getcwd())
-  local az = vim.fn.resolve(vim.fn.expand("~/az"))
-  return cwd == az or vim.startswith(cwd, az .. "/")
-end
-
-local function open_slot(agent, n)
-  if n > MAX_SLOTS then
-    vim.notify(("Sidekick: max %d sessions"):format(MAX_SLOTS), vim.log.levels.WARN)
-    return
-  end
-  vim.g.sidekick_agent = agent.name
-  require("sidekick.cli").toggle({ name = ensure_slot(agent, n), focus = true })
-end
-
---- Выбор агента; count сохраняется для слота.
-local function pick_agent(n)
-  local where = in_az() and " [песочница az-agent]" or ""
-  vim.ui.select(AGENTS, {
-    prompt = "Агент" .. where,
-    format_item = function(a)
-      return a.label .. (a.name == vim.g.sidekick_agent and "  (текущий)" or "")
-    end,
-  }, function(agent)
-    if agent then
-      open_slot(agent, n)
-    end
-  end)
-end
-
-local function toggle_slot()
-  local n = math.max(vim.v.count, 1)
-  local agent = agent_by_name(vim.g.sidekick_agent or "")
-  if agent then
-    open_slot(agent, n)
-  else
-    pick_agent(n)
-  end
+  Context._getcwd_fixed = true
 end
 
 return {
@@ -122,18 +93,14 @@ return {
   opts = {
     cli = {
       watch = true,
+      tools = build_tools(),
       win = {
         layout = "right",
         split = { width = 80 },
         keys = {
-          -- q в normal mode закрывает панель и мешает в tmux/Codex scrollback.
           hide_n = false,
-          -- <C-.> — глобальный Focus Sidekick; дефолтный hide конфликтует.
           hide_ctrl_dot = false,
-          -- <C-h> = Ctrl-Backspace в терминале; не уводить в соседнее окно.
           nav_left = false,
-          -- Ctrl-Backspace → Ctrl-W в cursor CLI (удалить слово назад).
-          -- <C-w> в terminal mode уже занят window-командами Neovim.
           ctrl_backspace = {
             "<C-BS>",
             function(t)
@@ -154,46 +121,95 @@ return {
             mode = "t",
             desc = "Delete word backward (send C-w to CLI)",
           },
+          -- Якорь на submit + прыжок к началу последнего обмена.
+          mark_enter = {
+            "<CR>",
+            function(t)
+              require("config.sidekick_scroll").mark(t)
+              if t.job then
+                vim.api.nvim_chan_send(t.job, "\r")
+              end
+            end,
+            mode = "t",
+            desc = "Mark scroll anchor and send Enter",
+          },
+          jump_last = {
+            "<M-o>",
+            function(t)
+              require("config.sidekick_scroll").jump(t)
+            end,
+            mode = "nt",
+            desc = "Jump to last send in scrollback",
+          },
+          -- nvim :terminal (libvterm) перекодирует ввод, до pi доходит не тот байт —
+          -- шлём CSI-u для S-CR напрямую в pty (только pi, другие CLIs его не ждут).
+          pi_shift_enter = {
+            "<S-CR>",
+            function(t)
+              if t.tool and t.tool.native_scroll and t.job then
+                vim.api.nvim_chan_send(t.job, "\x1b[13;2u")
+              end
+            end,
+            mode = "t",
+            desc = "Pi: insert newline (S-CR passthrough)",
+          },
+          pi_next_prompt = {
+            "<M-S-o>",
+            function(t)
+              if not (t.tool and t.tool.native_scroll) then
+                return
+              end
+              if t.job then
+                vim.api.nvim_chan_send(t.job, "\27[111;4u")
+              end
+            end,
+            mode = "t",
+            desc = "Pi: next prompt",
+          },
+          -- Pi nextPrompt: Ghostty CSI-u для M-S-o nvim не форвардит в pty — шлём сами.
+          pi_next_prompt_O = {
+            "<M-O>",
+            function(t)
+              if not (t.tool and t.tool.native_scroll) then
+                return
+              end
+              if t.job then
+                vim.api.nvim_chan_send(t.job, "\27[111;4u")
+              end
+            end,
+            mode = "t",
+            desc = "Pi: next prompt",
+          },
         },
       },
       mux = {
         backend = "tmux",
         enabled = true,
         create = "terminal",
+        -- cursor-agent раздувает history reprint'ами; запас для якоря.
+        dump = 8000,
       },
     },
   },
   config = function(_, opts)
     require("sidekick").setup(opts)
-
-    -- Дефолты Sidekick объединяются с opts, поэтому ограничиваем список после setup.
-    local tools = {}
-    for _, agent in ipairs(AGENTS) do
-      tools[agent.name .. "_1"] = make_tool(agent)
-    end
-    require("sidekick.config").cli.tools = tools
-
-    reconnect_sessions()
-    vim.api.nvim_create_autocmd("DirChanged", {
-      group = vim.api.nvim_create_augroup("sidekick_cursor_reconnect", { clear = true }),
-      callback = reconnect_sessions,
-    })
+    -- setup мержит дефолтные tools — оставляем только наши слоты.
+    require("sidekick.config").cli.tools = build_tools()
+    share_agent_across_az_tabs()
+    fix_context_getcwd_across_tabs()
+    require("config.sidekick_scroll").install_send_hook()
+    require("config.sidekick_agent").recall()
   end,
   keys = {
     {
       "<tab>",
       function()
-        -- if there is a next edit, jump to it, otherwise apply it if any
         if require("sidekick").nes_jump_or_apply() then
-          return -- jumped or applied
+          return
         end
-
-        -- if you are using Neovim's native inline completions
         if vim.lsp.inline_completion.get() then
           return
         end
-
-        -- fall back to normal tab
         return "<tab>"
       end,
       mode = { "i", "n" },
@@ -230,6 +246,14 @@ return {
       desc = "Send file to Sidekick",
     },
     {
+      "<leader>fp",
+      function()
+        require("config.sidekick_agent").send_location()
+      end,
+      mode = { "n", "x" },
+      desc = "Send @fullpath:line to Sidekick agent (focus)",
+    },
+    {
       "<leader>av",
       function()
         require("sidekick.cli").send({ msg = "{selection}" })
@@ -254,7 +278,6 @@ return {
       desc = "Focus Sidekick CLI",
     },
     {
-      -- langmapper (ru): <C-.> → <C-/>; Ghostty ctrl+KeyPeriod шлёт CSI-u в обеих раскладках.
       "<C-/>",
       function()
         require("sidekick.cli").focus()
@@ -264,17 +287,19 @@ return {
     },
     {
       "<M-x>",
-      toggle_slot,
+      function()
+        require("config.sidekick_agent").toggle()
+      end,
       mode = { "n", "t" },
-      desc = "Toggle Sidekick agent (count = slot 1..10; first time — pick agent)",
+      desc = "Toggle Sidekick agent sidebar",
     },
     {
       "<M-X>",
       function()
-        pick_agent(math.max(vim.v.count, 1))
+        require("config.sidekick_agent").pick_only()
       end,
       mode = { "n", "t" },
-      desc = "Pick Sidekick agent (claude/codex/cursor) and open slot",
+      desc = "Pick Sidekick agent",
     },
   },
 }

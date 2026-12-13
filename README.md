@@ -47,7 +47,6 @@ disabled on startup (you will see a notification about that).
 Disabled on Windows:
 
 - `config.gnupg`
-- `devcontainers.nvim`
 - `nvim-dap` (and related DAP plugins from `lua/plugins/dap.lua`)
 - `nvim-dap-view`
 - `nvim-lint`

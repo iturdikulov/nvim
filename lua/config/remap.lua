@@ -197,15 +197,6 @@ vim.keymap.set('n', '<leader>!', function()
     vim.cmd('startinsert')
 end, { desc = 'Run shell command in term and quit with q' })
 
--- Copy file:line (branch) to clipboard
-vim.keymap.set('n', '<leader>fp', function()
-    local path = vim.fn.expand('%:.')
-    local line = vim.fn.line('.')
-    local text = string.format('@%s:%d', path, line)
-    or string.format('%s:%d', path, line)
-    vim.fn.setreg('+', text)
-end, {desc = 'Yank file:line'})
-
 -- Open file in external program
 vim.keymap.set("n", "<leader>O", function()
     vim.ui.open(vim.fn.expand("%:p"))
@@ -239,11 +230,13 @@ vim.keymap.set(
 
 -- Copy current file path to clipboard
 vim.keymap.set("n", "<leader>l", function()
-    vim.fn.setreg("+", vim.fn.expand("%:."))
-    vim.notify(
-        ("'%s' was copied to clipboard"):format(vim.fn.getreg("+")),
-        vim.log.levels.INFO
-    )
+    local path = require("config.utils").buffer_relpath()
+    if not path then
+        vim.notify("No file path", vim.log.levels.WARN)
+        return
+    end
+    vim.fn.setreg("+", path)
+    vim.notify(("'%s' was copied to clipboard"):format(path), vim.log.levels.INFO)
 end, { silent = true, desc = "Yank relative file path" })
 
 ---------------
@@ -272,7 +265,11 @@ vim.keymap.set(
 
 -- Copy current location to clipboard
 vim.keymap.set("x", "<leader>l", function()
-    local path = vim.fn.expand("%:.")
+    local path = require("config.utils").buffer_relpath()
+    if not path then
+        vim.notify("No file path", vim.log.levels.WARN)
+        return
+    end
 
     local srow = vim.fn.line("v")
     local erow = vim.fn.line(".")
@@ -280,15 +277,10 @@ vim.keymap.set("x", "<leader>l", function()
         srow, erow = erow, srow
     end
 
-    if srow == erow then
-        vim.fn.setreg("+", ("%s:%d"):format(path, srow))
-    else
-        vim.fn.setreg("+", ("%s:%d-%d"):format(path, srow, erow))
-    end
-    vim.notify(
-        ("'%s' was copied to clipboard"):format(vim.fn.getreg("+")),
-        vim.log.levels.INFO
-    )
+    local text = srow == erow and ("%s:%d"):format(path, srow)
+        or ("%s:%d-%d"):format(path, srow, erow)
+    vim.fn.setreg("+", text)
+    vim.notify(("'%s' was copied to clipboard"):format(text), vim.log.levels.INFO)
 end, { silent = true, desc = "Yank path with line range" })
 
 -- Delete current file

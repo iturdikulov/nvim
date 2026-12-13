@@ -11,40 +11,6 @@ return {
 		"saadparwaiz1/cmp_luasnip",
 		"f3fora/cmp-spell",
 		{
-			"jedrzejboczar/devcontainers.nvim",
-			enabled = not require("config.platform").is_windows,
-			dependencies = { "miversen33/netman.nvim" },
-			config = function()
-				require("devcontainers").setup()
-
-				local status = require("config.lsp_status")
-
-				local cli = require("devcontainers.cli")
-				local devcontainer_up = cli.devcontainer_up
-				cli.devcontainer_up = function(...)
-					local args = { ... }
-					local notify = vim.notify
-					status.inc()
-					vim.notify = function(message, level, opts)
-						if message:match("^Starting devcontainer") and not message:match(": FAILED:") then
-							return {}
-						end
-						return notify(message, level, opts)
-					end
-
-					local ok, result = xpcall(function()
-						return devcontainer_up(unpack(args))
-					end, debug.traceback)
-					vim.notify = notify
-					status.dec()
-					if not ok then
-						error(result)
-					end
-					return result
-				end
-			end,
-		},
-		{
 			"mason-org/mason-lspconfig.nvim",
 			dependencies = {
 				{ "mason-org/mason.nvim", opts = {} },
@@ -52,7 +18,7 @@ return {
 			},
 			opts = (function()
 				local ensure_installed = {
-					"copilot",
+					--"copilot",
 					"lua_ls",
 					"stylua",
 					"powershell_es",
@@ -231,13 +197,9 @@ return {
 		local function show_lsp_commands()
 			local lines = {}
 			for _, client in ipairs(vim.lsp.get_clients({ bufnr = 0 })) do
-				local devcontainers = client.config._devcontainers or {}
 				table.insert(lines, ("# %s"):format(client.name))
 				table.insert(lines, ("root: %s"):format(client.config.root_dir or "?"))
-				table.insert(lines, ("cmd: %s"):format(vim.inspect(devcontainers.cmd or client.config.cmd)))
-				if devcontainers.original_cmd then
-					table.insert(lines, ("original: %s"):format(vim.inspect(devcontainers.original_cmd)))
-				end
+				table.insert(lines, ("cmd: %s"):format(vim.inspect(client.config.cmd)))
 			end
 			if #lines == 0 then
 				lines = { "No LSP clients attached to the current buffer" }
@@ -336,77 +298,25 @@ return {
 			require("cmp_nvim_lsp").default_capabilities()
 		)
 		local is_windows = require("config.platform").is_windows
-		local has_devcontainers = (not is_windows) and pcall(require, "devcontainers")
-		local container_lsp = has_devcontainers and require("config.container_lsp") or nil
-		local lsp_status = require("config.lsp_status")
-		local container_workspace = require("config.container_workspace")
-		local register_capability = vim.lsp.handlers["client/registerCapability"]
+		local az_workspace = require("config.az_workspace")
 
-		-- TODO: Remove when devcontainers.nvim handles container-only watcher baseUri values.
-		local function register_container_capability(err, params, ctx, config)
-			local client = vim.lsp.get_client_by_id(ctx.client_id)
-			local root_dir = client and client.config.root_dir
-			if root_dir and container_workspace.has_devcontainer_ancestor(root_dir) then
-				params = vim.deepcopy(params)
-				for _, registration in ipairs(params.registrations or {}) do
-					if registration.method == "workspace/didChangeWatchedFiles" then
-						local options = registration.registerOptions or {}
-						options.watchers = vim.tbl_filter(function(watcher)
-							local pattern = watcher.globPattern
-							local base_uri = type(pattern) == "table" and pattern.baseUri or nil
-							base_uri = type(base_uri) == "table" and base_uri.uri or base_uri
-							return type(base_uri) ~= "string"
-								or not base_uri:match("^file:")
-								or vim.uv.fs_stat(vim.uri_to_fname(base_uri)) ~= nil
-						end, options.watchers or {})
-						registration.registerOptions = options
-					end
-				end
-			end
-			return register_capability(err, params, ctx, config)
-		end
-
-		local function configure_container_lsp(name, config)
+		--- Host Mason LSP with az monorepo root_dir = packages/<name>.
+		local function configure_project_lsp(name, config)
 			local default_config = vim.lsp.config[name]
 			local default_root_dir = default_config.root_dir
 			local default_root_markers = default_config.root_markers
 			config = config or {}
 			local project_root_markers = config.project_root_markers
 			config.project_root_markers = nil
-			local container_cmd = container_lsp
-					and container_lsp.lsp_cmd(config.container_cmd or default_config.cmd, {
-						before_start = function()
-							lsp_status.inc()
-						end,
-					})
-				or nil
-			config.container_cmd = nil
-			config.cmd = function(dispatchers, client_config)
-				local root_dir = client_config.root_dir and vim.fs.normalize(client_config.root_dir)
-				if container_cmd and container_workspace.is_under_workspace(root_dir) then
-					return container_cmd(dispatchers, client_config)
-				end
-				local cmd = config.cmd_local or default_config.cmd
-				if type(cmd) == "function" then
-					return cmd(dispatchers, client_config)
-				end
-				return vim.lsp.rpc.start(cmd, dispatchers)
-			end
-			config.cmd_local = nil
-			config.handlers = vim.tbl_extend("force", config.handlers or {}, {
-				["client/registerCapability"] = register_container_capability,
-			})
 			config.root_dir = function(bufnr, on_dir)
 				-- Terminal, help and other virtual buffers are not project source files.
-				-- In particular, DAP's `docker compose logs` terminal must never be
-				-- announced to Python language servers as `term://…/docker`.
 				if vim.bo[bufnr].buftype ~= "" or vim.api.nvim_buf_get_name(bufnr):match("^%a+://") then
 					on_dir(nil)
 					return
 				end
 				-- Внутри monorepo с маркером `az` — только packages/*, не корень репо.
-				if container_workspace.workspace_root(bufnr) then
-					on_dir(container_workspace.find_project_root(bufnr, project_root_markers))
+				if az_workspace.workspace_root(bufnr) then
+					on_dir(az_workspace.find_project_root(bufnr, project_root_markers))
 					return
 				end
 
@@ -431,7 +341,7 @@ return {
 			"gdscript",
 			"gopls",
 			"dockerls",
-			"yamlls", -- host/mason only (not in az .devcontainer images)
+			"yamlls",
 		}
 		if not is_windows then
 			table.insert(base_config_lsp, "asm_lsp")
@@ -446,7 +356,7 @@ return {
 
 		vim.lsp.config("ansiblels", {
 			capabilities = capabilities,
-			filetypes = { "yaml", "yaml.ansible" },
+			filetypes = { "yaml.ansible" },
 			root_dir = function(bufnr, on_dir)
 				local root = vim.fs.root(bufnr, { "ansible.cfg", ".ansible-lint" })
 				if root then
@@ -482,38 +392,19 @@ return {
 		})
 		vim.lsp.enable("ansiblels")
 
-		-- JS/TS/Vue lint: nvim-lint + eslint_d (host); format: conform + prettier
-		-- yamlls / ansiblels: host + mason only (no yaml-language-server in az images)
-		local container_base_lsp = {
-			{ name = "bashls" },
-			{ name = "jsonls", cmd = { "vscode-json-language-server", "--stdio" } },
-		}
-
-		for _, server in ipairs(container_base_lsp) do
-			configure_container_lsp(server.name, {
-				capabilities = capabilities,
-				container_cmd = server.cmd,
-				filetypes = server.filetypes,
-			})
-			vim.lsp.enable(server.name)
-		end
+		configure_project_lsp("bashls", { capabilities = capabilities })
+		vim.lsp.enable("bashls")
+		configure_project_lsp("jsonls", {
+			capabilities = capabilities,
+			cmd = { "vscode-json-language-server", "--stdio" },
+		})
+		vim.lsp.enable("jsonls")
 
 		-- Vue / vtsls — https://github.com/vuejs/language-tools/wiki/Neovim
 		local local_vue_language_server_path = vim.fn.stdpath("data")
 			.. "/mason/packages/vue-language-server/node_modules/@vue/language-server"
 
-		local CONTAINER_VUE_LS = "/usr/local/lib/node_modules/@vue/language-server"
-		local CONTAINER_TSDK = "/usr/local/lib/node_modules/typescript/lib"
-
-		local function uses_devcontainer_lsp(root)
-			return root
-				and container_workspace.has_devcontainer_ancestor(root)
-		end
-
 		local function resolve_vue_language_server_path(root)
-			if uses_devcontainer_lsp(root) then
-				return CONTAINER_VUE_LS
-			end
 			root = root and vim.fs.normalize(root)
 			local candidates = {
 				root and (root .. "/node_modules/@vue/language-server"),
@@ -528,9 +419,6 @@ return {
 		end
 
 		local function resolve_typescript_tsdk(root)
-			if uses_devcontainer_lsp(root) then
-				return CONTAINER_TSDK
-			end
 			if not root then
 				return nil
 			end
@@ -675,8 +563,8 @@ return {
 
 		vim.api.nvim_set_hl(0, "@lsp.type.component", { link = "@type" })
 
-		configure_container_lsp("vtsls", vtsls_config)
-		configure_container_lsp("vue_ls", vue_ls_config)
+		configure_project_lsp("vtsls", vtsls_config)
+		configure_project_lsp("vue_ls", vue_ls_config)
 		vim.lsp.enable({ "vue_ls", "vtsls" })
 
 		vim.lsp.config("texlab", {
@@ -741,9 +629,17 @@ return {
 			},
 		})
 
-		configure_container_lsp("basedpyright", {
+		configure_project_lsp("basedpyright", {
 			capabilities = basedpyrightCapabilities,
 			project_root_markers = { "pyproject.toml", "requirements.txt" },
+			before_init = function(_, config)
+				local python = az_workspace.python_from_venv(config.root_dir, is_windows)
+				if python then
+					config.settings = vim.tbl_deep_extend("force", config.settings or {}, {
+						python = { pythonPath = python },
+					})
+				end
+			end,
 			settings = {
 				basedpyright = {
 					typeCheckingMode = "standard", -- off, basic, standard, strict, all
@@ -817,9 +713,21 @@ return {
 		})
 		vim.lsp.enable("basedpyright")
 
-		configure_container_lsp("pylsp", {
+		configure_project_lsp("pylsp", {
 			capabilities = capabilities,
 			project_root_markers = { "pyproject.toml", "requirements.txt" },
+			before_init = function(_, config)
+				local python = az_workspace.python_from_venv(config.root_dir, is_windows)
+				if python then
+					config.settings = vim.tbl_deep_extend("force", config.settings or {}, {
+						pylsp = {
+							plugins = {
+								jedi = { environment = python },
+							},
+						},
+					})
+				end
+			end,
 			on_attach = function(client)
 				-- Disable capabilities in favor to basedpyright
 				local disabled_capabilities = {
@@ -871,7 +779,7 @@ return {
 		})
 		vim.lsp.enable("pylsp")
 
-		configure_container_lsp("ruff", {
+		configure_project_lsp("ruff", {
 			capabilities = capabilities,
 			project_root_markers = { "pyproject.toml", "requirements.txt" },
 		})
@@ -948,6 +856,14 @@ return {
 					},
 				},
 			}),
+			-- Только Obsidian-хранилища: с маркером .git oxide индексирует весь репо
+			-- (в ~/az тысячи .md из node_modules) и nvim подвисает
+			root_dir = function(bufnr, on_dir)
+				local root = vim.fs.root(bufnr, { ".obsidian", ".moxide.toml" })
+				if root then
+					on_dir(root)
+				end
+			end,
 		})
 		vim.lsp.enable("markdown_oxide")
 
@@ -988,7 +904,7 @@ return {
 		})
 		vim.lsp.enable("sqls")
 
-		vim.lsp.enable("copilot")
+		-- vim.lsp.enable("copilot")
 
 		-- Configure diagnostic
 		vim.diagnostic.config({
@@ -1009,6 +925,62 @@ return {
 		-- Enable formatting on-type if possible
 		vim.lsp.on_type_formatting.enable()
 
+		--- tsserver отдаёт описание параметра и в documentation, и в tags (@param):
+		--- убираем строку `- текст`, строку `*@param* ...` оставляем.
+		local function dedupe_param_hover(value)
+			local out = {}
+			for _, line in ipairs(vim.split(value, "\n", { plain = true })) do
+				local text = line:match("^%*@param%*%s+`[^`]+`%s+—%s+(.+)$")
+				if text then
+					text = vim.trim(text)
+					for i, prev in ipairs(out) do
+						if (vim.trim(prev):gsub("^%-%s+", "")) == text then
+							table.remove(out, i)
+							if out[i] == "" then
+								table.remove(out, i)
+							end
+							break
+						end
+					end
+				end
+				table.insert(out, line)
+			end
+			return (table.concat(out, "\n"):gsub("%s+$", ""))
+		end
+
+		local dedupe_clients = { vtsls = true, ts_ls = true, vue_ls = true }
+		local function wrap_hover_request(client)
+			if not dedupe_clients[client.name] or client._param_hover_dedupe then
+				return
+			end
+			client._param_hover_dedupe = true
+			local orig = client.request
+			client.request = function(self, method, params, handler, bufnr)
+				if method == "textDocument/hover" and handler then
+					local orig_handler = handler
+					handler = function(err, result, ...)
+						local c = result and result.contents
+						if type(c) == "string" then
+							-- tsserver отдаёт contents обычной строкой (MarkedString)
+							result.contents = dedupe_param_hover(c)
+						elseif type(c) == "table" and type(c.value) == "string" then
+							c.value = dedupe_param_hover(c.value)
+						elseif type(c) == "table" then
+							for i, item in ipairs(c) do
+								if type(item) == "string" then
+									c[i] = dedupe_param_hover(item)
+								elseif type(item) == "table" and type(item.value) == "string" and not item.language then
+									item.value = dedupe_param_hover(item.value)
+								end
+							end
+						end
+						return orig_handler(err, result, ...)
+					end
+				end
+				return orig(self, method, params, handler, bufnr)
+			end
+		end
+
 		local augroup = vim.api.nvim_create_augroup
 		local autocmd = vim.api.nvim_create_autocmd
 		local LSPGroup = augroup("LSPGroup", {})
@@ -1020,6 +992,10 @@ return {
 					if client:supports_method("textDocument/inlineCompletion", e.buf) then
 						vim.lsp.inline_completion.enable(true, { bufnr = e.buf })
 					end
+				end
+
+				if client then
+					wrap_hover_request(client)
 				end
 
 				local map = function(lhs, rhs, desc)

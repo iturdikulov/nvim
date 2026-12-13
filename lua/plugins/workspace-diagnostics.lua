@@ -1,11 +1,9 @@
-local container_workspace = require("config.container_workspace")
-
 local SKIP_CLIENTS = {
 	copilot = true,
 	pylsp = true,
 }
 
---- vue_ls + vtsls на одном .vue → двойной didOpen через devcontainer.
+--- vue_ls + vtsls на одном .vue → двойной didOpen; workspace diagnostics только через vtsls.
 --- @param clients vim.lsp.Client[]
 --- @return vim.lsp.Client[]
 local function filter_workspace_clients(clients)
@@ -158,45 +156,6 @@ local function diagnostic_file_count()
 	return vim.tbl_count(seen)
 end
 
---- @param workspace string
---- @param host_path string
---- @return string
-local function to_container_path(workspace, host_path)
-	local remote = "/workspace"
-	local ok, cache = pcall(require, "devcontainers.cache")
-	if ok then
-		local entry = cache.check(workspace)
-		if entry and entry.remote_dir then
-			remote = entry.remote_dir
-		end
-	end
-	host_path = vim.fs.normalize(host_path)
-	if vim.startswith(host_path, workspace) then
-		return remote .. host_path:sub(#workspace + 1)
-	end
-	return host_path
-end
-
---- @param workspace string
---- @param container_path string
---- @return string
-local function container_path_to_host(workspace, container_path)
-	local remote = "/workspace"
-	local ok, cache = pcall(require, "devcontainers.cache")
-	if ok then
-		local entry = cache.check(workspace)
-		if entry and entry.remote_dir then
-			remote = entry.remote_dir
-		end
-	end
-	container_path = vim.fs.normalize(container_path)
-	workspace = vim.fs.normalize(workspace)
-	if vim.startswith(container_path, remote) then
-		return workspace .. container_path:sub(#remote + 1)
-	end
-	return container_path
-end
-
 local ESLINT_FT = {
 	javascript = true,
 	javascriptreact = true,
@@ -243,30 +202,40 @@ local function parse_eslint_batch(output)
 	return by_file
 end
 
---- Один eslint_d на весь пакет в devcontainer (~2 с вместо сотен exec).
+--- @param package_root string
+--- @return string?
+local function resolve_eslint_bin(package_root)
+	local eslint_d = vim.fs.joinpath(package_root, "node_modules", ".bin", "eslint_d")
+	if vim.fn.executable(eslint_d) == 1 then
+		return eslint_d
+	end
+	local eslint = vim.fs.joinpath(package_root, "node_modules", ".bin", "eslint")
+	if vim.fn.executable(eslint) == 1 then
+		return eslint
+	end
+	if vim.fn.executable("eslint_d") == 1 then
+		return "eslint_d"
+	end
+	return nil
+end
+
+--- Один eslint на пакет (~2 с вместо сотен вызовов).
 --- @param context_bufnr integer
 --- @param bufnrs integer[]
 --- @return boolean ran
-local function lint_buffers_batch_container(context_bufnr, bufnrs)
+local function lint_buffers_batch(context_bufnr, bufnrs)
 	local ok_lint, lint = pcall(require, "lint")
 	if not ok_lint then
 		return false
 	end
 
 	local package_root = vim.fs.root(context_bufnr, eslint_root_markers)
-	local workspace = container_workspace.workspace_root(context_bufnr)
-	if not package_root or not workspace then
+	if not package_root then
 		return false
 	end
 	package_root = vim.fs.normalize(package_root)
-	workspace = vim.fs.normalize(workspace)
-
-	if container_workspace.container_kind(package_root) ~= "frontend" then
-		return false
-	end
-
-	local ok_cli, cli = pcall(require, "devcontainers.cli")
-	if not ok_cli or not cli.container_is_running(package_root) then
+	local eslint = resolve_eslint_bin(package_root)
+	if not eslint then
 		return false
 	end
 
@@ -285,24 +254,17 @@ local function lint_buffers_batch_container(context_bufnr, bufnrs)
 		return false
 	end
 
-	local container_pkg = to_container_path(workspace, package_root)
-	local cmdline = table.concat(vim.tbl_map(vim.fn.shellescape, rel_files), " ")
-	local shell = string.format(
-		"cd %s && eslint_d --format json --cache %s",
-		vim.fn.shellescape(container_pkg),
-		cmdline
-	)
-	local cmd = cli.cmd(package_root, "exec", "sh", "-c", shell)
-	local result = vim.system(cmd, { timeout = 120000 }):wait()
+	local cmd = { eslint, "--format", "json", "--cache" }
+	vim.list_extend(cmd, rel_files)
+	local result = vim.system(cmd, { cwd = package_root, timeout = 120000 }):wait()
 	if result.code ~= 0 and vim.trim(result.stdout or "") == "" then
 		return false
 	end
 
 	local by_file = parse_eslint_batch(result.stdout or "")
 	local ns = lint.get_namespace("eslint_d")
-	for container_path, diags in pairs(by_file) do
-		local host = container_path_to_host(workspace, container_path)
-		local file_bufnr = vim.fn.bufadd(host)
+	for path, diags in pairs(by_file) do
+		local file_bufnr = vim.fn.bufadd(path)
 		vim.fn.bufload(file_bufnr)
 		vim.bo[file_bufnr].bufhidden = "hide"
 		vim.diagnostic.set(ns, file_bufnr, diags)
@@ -312,53 +274,29 @@ end
 
 --- @param linter lint.Linter
 --- @return lint.Linter
-local function wrap_eslint_d_for_container(linter)
+local function wrap_eslint_for_package(linter)
 	if linter.name ~= "eslint_d" then
 		return linter
 	end
 
 	local bufnr = vim.api.nvim_get_current_buf()
 	local package_root = vim.fs.root(bufnr, eslint_root_markers)
-	if package_root then
-		linter.cwd = package_root
-	end
-
-	local workspace = container_workspace.workspace_root(bufnr)
-	if not workspace or not package_root then
+	if not package_root then
 		return linter
 	end
-	workspace = vim.fs.normalize(workspace)
-	package_root = vim.fs.normalize(package_root)
-
-	if container_workspace.container_kind(package_root) ~= "frontend" then
-		return linter
+	linter.cwd = package_root
+	local bin = resolve_eslint_bin(package_root)
+	if bin then
+		linter.cmd = bin
 	end
-
-	local ok_cli, cli = pcall(require, "devcontainers.cli")
-	if not ok_cli or not cli.container_is_running(package_root) then
-		return linter
-	end
-
-	local host_fname = vim.api.nvim_buf_get_name(bufnr)
-	local container_fname = to_container_path(workspace, host_fname)
-	local container_pkg = to_container_path(workspace, package_root)
-	local shell = string.format(
-		"cd %s && exec eslint_d --format json --stdin --stdin-filename %s",
-		vim.fn.shellescape(container_pkg),
-		vim.fn.shellescape(container_fname)
-	)
-	local prefix = cli.cmd(package_root, "exec", "sh", "-c", shell)
-	linter.cmd = prefix[1]
-	linter.args = vim.list_slice(prefix, 2)
 	return linter
 end
 
 --- @param bufnrs integer[]
---- @param opts? { via_container?: boolean, context_bufnr?: integer }
+--- @param opts? { batch?: boolean, context_bufnr?: integer }
 local function lint_buffers(bufnrs, opts)
 	opts = opts or {}
-	if opts.via_container and opts.context_bufnr then
-		lint_buffers_batch_container(opts.context_bufnr, bufnrs)
+	if opts.batch and opts.context_bufnr and lint_buffers_batch(opts.context_bufnr, bufnrs) then
 		return
 	end
 
@@ -372,7 +310,7 @@ local function lint_buffers(bufnrs, opts)
 			vim.api.nvim_buf_call(bufnr, function()
 				if lint.linters_by_ft[vim.bo.filetype] then
 					lint.try_lint(nil, {
-						wrap_linter = wrap_eslint_d_for_container,
+						wrap_linter = wrap_eslint_for_package,
 						ignore_errors = true,
 					})
 				end
@@ -400,8 +338,8 @@ local function attach_client_files(client, bufnr, on_done)
 	local attached = {}
 	local opened = 0
 	local index = 1
-	local batch_size = client.config._devcontainers and 12 or 16
-	local batch_delay_ms = client.config._devcontainers and 25 or 0
+	local batch_size = 16
+	local batch_delay_ms = 0
 
 	local function next_batch()
 		local limit = math.min(index + batch_size - 1, #files)
@@ -510,13 +448,6 @@ local function run_workspace_diagnostics()
 	local total_files = 0
 	local ran = {}
 	local all_bufnrs = {}
-	local has_container = false
-	for _, client in ipairs(clients) do
-		if client.config._devcontainers then
-			has_container = true
-			break
-		end
-	end
 
 	vim.notify(
 		"Сканирую workspace… Trouble откроется после стабилизации",
@@ -533,10 +464,10 @@ local function run_workspace_diagnostics()
 				unique_bufnrs[#unique_bufnrs + 1] = b
 			end
 		end
-		lint_buffers(unique_bufnrs, { via_container = has_container, context_bufnr = bufnr })
+		lint_buffers(unique_bufnrs, { batch = true, context_bufnr = bufnr })
 		wait_for_diagnostics(90000, {
-			min_wait_ms = has_container and 3000 or 4000,
-			stable_polls = has_container and 5 or 6,
+			min_wait_ms = 4000,
+			stable_polls = 6,
 		}, function()
 			local scope = vim.fs.normalize(clients[1].config.root_dir or root)
 			local diags = diagnostic_count()

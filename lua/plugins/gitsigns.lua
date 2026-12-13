@@ -7,6 +7,26 @@ return {
                     delay = 2000,
                     virt_text_pos = "eol",
                 },
+
+                -- Глифы: форма кодирует тип изменения, цвет — стадию.
+                -- Неиндексированные — тонкая полоса, индексированные —
+                -- широкая сплошная (различимо даже без цвета).
+                signs = {
+                    add = { text = "┃" },
+                    change = { text = "┃" },
+                    delete = { text = "▁" },
+                    topdelete = { text = "▔" },
+                    changedelete = { text = "~" },
+                    untracked = { text = "┆" },
+                },
+                signs_staged = {
+                    add = { text = "▌" },
+                    change = { text = "▌" },
+                    delete = { text = "▄" },
+                    topdelete = { text = "▀" },
+                    changedelete = { text = "▋" },
+                },
+                signs_staged_enable = true,
                 on_attach = function(bufnr)
                     local gitsigns = require("gitsigns")
 

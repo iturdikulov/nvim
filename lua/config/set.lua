@@ -1,3 +1,39 @@
+-- Mason node LSPs (vtsls, vue_ls, …) use `#!/usr/bin/env node` — need node on PATH
+-- when nvim is started without nvm (GUI, some launchers).
+do
+	if vim.fn.executable("node") ~= 1 then
+		local nvm = vim.fn.expand("~/.nvm")
+		local bin ---@type string|nil
+		local alias = vim.fs.joinpath(nvm, "alias", "default")
+		if vim.uv.fs_stat(alias) then
+			local ver = vim.trim(vim.fn.readfile(alias)[1] or "")
+			if ver ~= "" then
+				local matches = vim.fn.glob(nvm .. "/versions/node/v" .. ver .. "*/bin", false, true)
+				bin = matches[#matches]
+			end
+		end
+		if not bin then
+			local all = vim.fn.glob(nvm .. "/versions/node/*/bin", false, true)
+			bin = all[#all]
+		end
+		if bin and vim.fn.executable(bin .. "/node") == 1 then
+			vim.env.PATH = bin .. ":" .. (vim.env.PATH or "")
+		end
+	end
+end
+
+-- LSP log: no built-in rotation; default WARN fills with server noise (basedpyright…).
+-- Keep ERROR+ only; truncate if oversized (nvim warns only at ~1GB).
+do
+	vim.lsp.log.set_level(vim.log.levels.ERROR)
+	local path = vim.lsp.log.get_filename()
+	local st = vim.uv.fs_stat(path)
+	local max_bytes = 5 * 1024 * 1024 -- 5 MiB
+	if st and st.size > max_bytes then
+		vim.fn.writefile({}, path)
+	end
+end
+
 vim.opt.colorcolumn = "80"
 vim.opt.textwidth = 0
 vim.opt.termguicolors = true
@@ -199,4 +235,17 @@ vim.filetype.add({
     sh = "sh",
     bash = "sh",
   },
+  -- ansiblels expects yaml.ansible (must be a known filetype for :checkhealth vim.lsp)
+  pattern = {
+    [".*/playbooks/.*%.ya?ml"] = "yaml.ansible",
+    [".*/roles/.*/tasks/.*%.ya?ml"] = "yaml.ansible",
+    [".*/roles/.*/handlers/.*%.ya?ml"] = "yaml.ansible",
+    [".*/roles/.*/meta/.*%.ya?ml"] = "yaml.ansible",
+    [".*/roles/.*/defaults/.*%.ya?ml"] = "yaml.ansible",
+    [".*/roles/.*/vars/.*%.ya?ml"] = "yaml.ansible",
+    [".*/group_vars/.*"] = "yaml.ansible",
+    [".*/host_vars/.*"] = "yaml.ansible",
+    [".*/inventory/.*%.ya?ml"] = "yaml.ansible",
+  },
 })
+vim.treesitter.language.register("yaml", "yaml.ansible")

@@ -52,13 +52,25 @@ vim.opt.spell = false
 
 local group = vim.api.nvim_create_augroup("Spellcheck", { clear = true })
 
+local function apply_code_spell(ev)
+	if not vim.tbl_contains(query_filetypes, vim.bo[ev.buf].filetype) then
+		return
+	end
+	apply_spell("camel,noplainbuffer")
+end
+
 vim.api.nvim_create_autocmd("FileType", {
 	group = group,
 	pattern = query_filetypes,
-	callback = function()
-		apply_spell("camel,noplainbuffer")
-	end,
-	desc = "Spellcheck only in @spell regions",
+	callback = apply_code_spell,
+	desc = "Spellcheck only in @spell regions (comments)",
+})
+
+-- Re-apply if something toggles 'spell' without spelloptions (e.g. snacks).
+vim.api.nvim_create_autocmd("BufWinEnter", {
+	group = group,
+	callback = apply_code_spell,
+	desc = "Keep noplainbuffer spell on code buffers",
 })
 
 vim.api.nvim_create_autocmd("FileType", {

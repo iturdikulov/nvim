@@ -8,8 +8,6 @@ return {
 	},
 	opts = {
 		auto_install = true,
-		highlight = { enable = true },
-		indent = { enable = true },
 	},
 	config = function(_, opts)
 		local is_windows = require("config.platform").is_windows
@@ -31,6 +29,20 @@ return {
 		require("nvim-treesitter").setup(opts)
 		-- jsonc parser is flaky on Windows; reuse json for jsonc buffers.
 		vim.treesitter.language.register("json", "jsonc")
+
+		-- nvim-treesitter `main`: highlight/indent are NOT enabled by setup opts —
+		-- must call vim.treesitter.start() (see upstream README). Without it,
+		-- python.vim @Spell marks all strings → false spell in SQL migrations.
+		vim.api.nvim_create_autocmd("FileType", {
+			group = vim.api.nvim_create_augroup("TreesitterStart", { clear = true }),
+			callback = function(ev)
+				local ok = pcall(vim.treesitter.start, ev.buf)
+				if ok then
+					vim.bo[ev.buf].indentexpr = "v:lua.require'nvim-treesitter'.indentexpr()"
+				end
+			end,
+		})
+
 		require("nvim-treesitter").install({
 			"comment",
 			"bash",

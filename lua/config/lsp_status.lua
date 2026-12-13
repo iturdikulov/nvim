@@ -1,28 +1,39 @@
---- Индикатор «LSP attach» в statusline для container и local LSP.
+--- Индикатор «LSP attach» в statusline (без поллинга inlay hints).
 local M = {}
 
 local pending = 0
----@type table<number, { bufnr: integer, supports_hints: boolean, started_at: integer, saw_progress: boolean, timer?: userdata }>
+---@type table<number, { started_at: integer, saw_progress: boolean, timer?: uv.uv_timer_t }>
 local watches = {}
 ---@type table<number, integer>
 local progress_tokens = {}
 local setup_done = false
+local redraw_scheduled = false
 
-local READY_TIMEOUT_MS = 20000
-local AUX_LSP_GRACE_MS = 1500
+--- Keep status visible briefly after attach if the server never sends progress.
+local IDLE_READY_MS = 800
+local HARD_TIMEOUT_MS = 15000
+
+local function schedule_redraw()
+	if redraw_scheduled then
+		return
+	end
+	redraw_scheduled = true
+	vim.schedule(function()
+		redraw_scheduled = false
+		pcall(vim.cmd.redrawstatus)
+	end)
+end
 
 local function sync_global()
 	vim.g.lsp_attach_status = pending > 0 or nil
-	pcall(vim.cmd.redrawstatus, { bang = true })
+	schedule_redraw()
 end
 
---- Увеличивает счётчик активных LSP/devcontainer операций.
 function M.inc()
 	pending = pending + 1
 	sync_global()
 end
 
---- Уменьшает счётчик; сбрасывает индикатор при достижении нуля.
 function M.dec()
 	if pending > 0 then
 		pending = pending - 1
@@ -30,25 +41,12 @@ function M.dec()
 	sync_global()
 end
 
---- @param client vim.lsp.Client
+---@param client vim.lsp.Client
 local function should_track(client)
-	return client.name ~= "null-ls"
+	return client.name ~= "null-ls" and client.name ~= "copilot"
 end
 
---- @param client vim.lsp.Client
-local function client_supports_inlay_hints(client)
-	local cap = client.server_capabilities.inlayHintProvider
-	return cap ~= nil and cap ~= false and cap ~= vim.NIL
-end
-
---- @param bufnr integer
---- @param client_id integer
-local function has_inlay_hints(bufnr, client_id)
-	local ok, hints = pcall(vim.lsp.inlay_hint.get, { bufnr = bufnr, client_id = client_id })
-	return ok and type(hints) == "table" and #hints > 0
-end
-
---- @param watch { timer?: userdata }
+---@param watch { timer?: uv.uv_timer_t }
 local function stop_timer(watch)
 	if not watch.timer then
 		return
@@ -60,7 +58,7 @@ local function stop_timer(watch)
 	watch.timer = nil
 end
 
---- @param client_id integer
+---@param client_id integer
 local function finish_watch(client_id)
 	local watch = watches[client_id]
 	if not watch then
@@ -72,89 +70,53 @@ local function finish_watch(client_id)
 	M.dec()
 end
 
---- @param client_id integer
+---@param client_id integer
 local function try_finish(client_id)
 	local watch = watches[client_id]
 	if not watch then
 		return
 	end
-
-	local client = vim.lsp.get_client_by_id(client_id)
-	if not client then
-		finish_watch(client_id)
+	if (progress_tokens[client_id] or 0) > 0 then
 		return
 	end
-
-	local active_progress = (progress_tokens[client_id] or 0) > 0
 	local elapsed = vim.uv.now() - watch.started_at
-
-	if watch.supports_hints then
-		if has_inlay_hints(watch.bufnr, client_id) then
-			finish_watch(client_id)
-			return
-		end
-		-- vtsls/vue часто advertise hints, но на .vue они долго/никогда не приходят —
-		-- не держим «LSP attach» до READY_TIMEOUT, считаем готовым после progress.
-		if watch.saw_progress and not active_progress then
-			finish_watch(client_id)
-			return
-		end
-		if not active_progress and elapsed > AUX_LSP_GRACE_MS then
-			finish_watch(client_id)
-			return
-		end
-		if elapsed > READY_TIMEOUT_MS then
-			finish_watch(client_id)
-		end
-		return
-	end
-
-	if active_progress then
-		return
-	end
-
-	if watch.saw_progress or elapsed > AUX_LSP_GRACE_MS then
-		finish_watch(client_id)
-		return
-	end
-
-	if elapsed > READY_TIMEOUT_MS then
+	-- After progress completed, or idle grace if server sent none.
+	if watch.saw_progress or elapsed >= IDLE_READY_MS or elapsed >= HARD_TIMEOUT_MS then
 		finish_watch(client_id)
 	end
 end
 
---- Ждёт фактической готовности LSP (inlay hints / progress), а не только attach.
---- @param client vim.lsp.Client
---- @param bufnr integer
---- @param opts? { skip_inc?: boolean }
-local function watch_client_ready(client, bufnr, opts)
-	opts = opts or {}
+---@param client vim.lsp.Client
+local function watch_client_ready(client)
 	local client_id = client.id
 	if watches[client_id] then
 		return
 	end
-
-	if not opts.skip_inc then
-		M.inc()
-	end
-
-	watches[client_id] = {
-		bufnr = bufnr,
-		supports_hints = client_supports_inlay_hints(client),
+	M.inc()
+	local watch = {
 		started_at = vim.uv.now(),
 		saw_progress = false,
 	}
+	watches[client_id] = watch
 
 	local timer = vim.uv.new_timer()
-	watches[client_id].timer = timer
-	timer:start(250, 250, function()
+	watch.timer = timer
+	-- Light tick: no LSP requests, only timeouts.
+	timer:start(IDLE_READY_MS, 500, function()
 		vim.schedule(function()
+			if not watches[client_id] then
+				return
+			end
+			local elapsed = vim.uv.now() - watch.started_at
+			if elapsed >= HARD_TIMEOUT_MS then
+				finish_watch(client_id)
+				return
+			end
 			try_finish(client_id)
 		end)
 	end)
 end
 
---- Регистрирует autocmd для attach/progress/error всех LSP клиентов.
 function M.setup()
 	if setup_done then
 		return
@@ -170,8 +132,7 @@ function M.setup()
 			if not client or not should_track(client) then
 				return
 			end
-			local skip_inc = client.config._devcontainers ~= nil
-			watch_client_ready(client, ev.buf, { skip_inc = skip_inc })
+			watch_client_ready(client)
 		end,
 	})
 
@@ -191,29 +152,17 @@ function M.setup()
 				local watch = watches[client_id]
 				if watch then
 					watch.saw_progress = true
+				elseif should_track(client) then
+					-- Progress before our LspAttach watch (rare) — start tracking.
+					watch_client_ready(client)
+					local w = watches[client_id]
+					if w then
+						w.saw_progress = true
+					end
 				end
 			elseif kind == "end" then
 				progress_tokens[client_id] = math.max(0, (progress_tokens[client_id] or 0) - 1)
 				try_finish(client_id)
-			end
-		end,
-	})
-
-	vim.api.nvim_create_autocmd("LspNotify", {
-		group = group,
-		callback = function(ev)
-			if ev.data.event ~= "init_error" then
-				return
-			end
-			local client = vim.lsp.get_client_by_id(ev.data.client_id)
-			if not client or not should_track(client) then
-				return
-			end
-			local client_id = ev.data.client_id
-			if watches[client_id] then
-				finish_watch(client_id)
-			else
-				M.dec()
 			end
 		end,
 	})

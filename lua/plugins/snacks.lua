@@ -19,6 +19,60 @@ local function pick_project_oldfiles()
 	require("snacks").dashboard.pick("oldfiles", { filter = { [scope] = true } })
 end
 
+--- tmux `extended-keys always` breaks snacks DA detect (TermResponse leaks into
+--- the buffer as "Ghostty 1.3.1" / "ostty …"). Upstream only special-cases `on`.
+--- See folke/snacks.nvim#2332. Also force image scale 1× (HiDPI guesses ~2×).
+local function patch_image_terminal_detect()
+	local ok, term = pcall(require, "snacks.image.terminal")
+	if not ok or term._detect_patched then
+		return
+	end
+	term._detect_patched = true
+
+	local orig_size = term.size
+	term.size = function()
+		local s = orig_size()
+		s.scale = 1
+		return s
+	end
+
+	local orig = term._detect
+	term._detect = function(cb)
+		if term._terminal then
+			return orig(cb)
+		end
+		if vim.env.TMUX then
+			pcall(vim.fn.system, { "tmux", "set", "-p", "allow-passthrough", "all" })
+			term.transform = function(data)
+				return ("\027Ptmux;" .. data:gsub("\027", "\027\027")) .. "\027\\"
+			end
+			local ok_ek, ek = pcall(vim.fn.system, { "tmux", "show", "-g", "extended-keys" })
+			ek = ok_ek and vim.trim(ek) or ""
+			-- match "on" (upstream) and "always" (our tmux.conf)
+			if ek:find(" on$") or ek:find(" always$") then
+				local ok_name, name =
+					pcall(vim.fn.system, { "tmux", "display-message", "-p", "#{client_termname}" })
+				if ok_name then
+					term._terminal = {
+						terminal = vim.trim(name):gsub("^xterm%-", ""),
+						version = "tmux-client_termname",
+						pending = { cb },
+					}
+					vim.schedule(function()
+						local todo = term._terminal.pending or {}
+						term._terminal.pending = nil
+						for _, c in ipairs(todo) do
+							c(term._terminal)
+						end
+					end)
+					return
+				end
+			end
+		end
+		return orig(cb)
+	end
+end
+
 return {
 	"folke/snacks.nvim",
 	priority = 1000,
@@ -26,6 +80,10 @@ return {
 	dependencies = {
 		"nvim-tree/nvim-web-devicons",
 	},
+	config = function(_, opts)
+		require("snacks").setup(opts)
+		patch_image_terminal_detect()
+	end,
 	opts = {
 		dashboard = {
 			width = 90,
@@ -106,6 +164,17 @@ return {
 			},
 		},
 		explorer = { replace_netrw = true },
+		image = {
+			enabled = true,
+			-- math needs tectonic; images + mermaid only for now
+			math = { enabled = false },
+			doc = {
+				inline = true,
+				-- without placeholders snacks falls back to float+CursorMoved hover
+				-- ("popup-master"); that fires on open and breaks the buffer UX
+				float = false,
+			},
+		},
 		bigfile = {
 			enabled = true,
 		},
@@ -201,6 +270,13 @@ return {
 			end,
 			desc = "Dashboard",
 		},
+		{
+			"<leader>ip",
+			function()
+				Snacks.image.hover()
+			end,
+			desc = "Image preview",
+		},
 		-- Other
 		{
 			"<leader>pv",
@@ -262,9 +338,20 @@ return {
 		{
 			"<leader>gg",
 			function()
-				Snacks.lazygit()
+				local cwd = vim.fn.getcwd()
+				local yadm_dir = vim.fn.expand("~/.config/yadm")
+				if vim.startswith(cwd, yadm_dir) then
+					Snacks.lazygit({
+						args = {
+							"--git-dir=" .. vim.fn.expand("~/.local/share/yadm/repo.git"),
+							"--work-tree=" .. vim.fn.expand("~"),
+						},
+					})
+				else
+					Snacks.lazygit()
+				end
 			end,
-			desc = "Lazygit",
+			desc = "Lazygit (yadm if in ~/.config/yadm)",
 		},
 		{
 			"<leader>gG",
@@ -356,6 +443,12 @@ return {
 		},
 	},
 	init = function()
+		-- Ghostty+tmux: snacks only queries client_termname when extended-keys is
+		-- exactly "on"; we use "always", so TermResponse never completes and
+		-- ghostty/placeholders stay undetected → float popups instead of inline.
+		-- Force ghostty (still stacks with tmux transform via TMUX). See snacks #2332.
+		vim.env.SNACKS_GHOSTTY = "true"
+
 		vim.api.nvim_create_autocmd("User", {
 			pattern = "VeryLazy",
 			callback = function()
